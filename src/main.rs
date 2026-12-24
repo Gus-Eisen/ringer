@@ -24,7 +24,7 @@ const WAVE: &str = "*~";
 enum Mode {
     /// Entering a time. Digits fill from the right, microwave style.
     Input,
-    Running { end: Instant, total: Duration },
+    Running { end: Instant, total: Duration, alarm: Alarm },
     /// Holding the Alarm keeps it ringing; dropping it stops the sound.
     Ringing { _alarm: Alarm },
 }
@@ -60,7 +60,8 @@ impl App {
 
     fn start(&mut self, duration: Duration) {
         self.mute.check_now();
-        self.mode = Mode::Running { end: Instant::now() + duration, total: duration };
+        let end = Instant::now() + duration;
+        self.mode = Mode::Running { end, total: duration, alarm: Alarm::schedule(end) };
     }
 
     /// The input digits padded to six places as (hours, minutes, seconds).
@@ -76,9 +77,9 @@ impl App {
     }
 
     fn tick(&mut self) {
-        if let Mode::Running { end, .. } = self.mode {
-            if Instant::now() >= end {
-                self.mode = Mode::Ringing { _alarm: Alarm::start() };
+        if matches!(self.mode, Mode::Running { end, .. } if Instant::now() >= end) {
+            if let Mode::Running { alarm, .. } = std::mem::replace(&mut self.mode, Mode::Input) {
+                self.mode = Mode::Ringing { _alarm: alarm };
             }
         }
     }
@@ -184,7 +185,7 @@ impl App {
                     "0-9 set time · Backspace erase · Del clear · Enter start · q quit",
                 )
             }
-            Mode::Running { end, total } => {
+            Mode::Running { end, total, .. } => {
                 let left = end.saturating_duration_since(Instant::now());
                 let remaining = left.as_secs_f64() / total.as_secs_f64();
                 // Round up so the display shows 00:00:01 until the very end.

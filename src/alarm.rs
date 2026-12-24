@@ -1,6 +1,7 @@
 //! Plays an alarm sound on a loop until dropped.
 //!
-//! macOS plays a built-in system sound with `afplay`. Linux plays a chime
+//! macOS preloads a built-in system sound with AVAudioPlayer, falling back to
+//! `afplay`. Linux plays a chime
 //! that ringer generates itself, through whichever of PipeWire (`pw-play`),
 //! PulseAudio (`paplay`) or ALSA (`aplay`) is installed, so it doesn't depend
 //! on a sound theme being present. If no player works, the terminal bell rings
@@ -8,43 +9,51 @@
 
 use std::{
     process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::mpsc::{self, Receiver, Sender, RecvTimeoutError},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct Alarm {
-    stop: Arc<AtomicBool>,
+    stop: Sender<()>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Alarm {
-    pub fn start() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
+    /// Schedule independently of the terminal draw loop. The native macOS
+    /// player prepares its audio buffers before the countdown expires.
+    pub fn schedule(end: Instant) -> Self {
+        let (stop, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            if macos::ring(end, &rx) {
+                return;
+            }
+
+            if cancelled_until(&rx, end) {
+                return;
+            }
+
             let mut player = Player::new();
-            while !flag.load(Ordering::Relaxed) {
+            while !cancelled(&rx, Duration::ZERO) {
                 let Some(mut child) = player.play() else {
                     // No working player: fall back to the terminal bell.
+                    use std::io::Write;
                     print!("\x07");
-                    thread::sleep(Duration::from_millis(800));
+                    let _ = std::io::stdout().flush();
+                    if cancelled(&rx, Duration::from_millis(800)) {
+                        return;
+                    }
                     continue;
                 };
-                // Poll so the sound can be cut off immediately when stopped.
                 loop {
-                    if flag.load(Ordering::Relaxed) {
+                    if cancelled(&rx, Duration::from_millis(30)) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return;
                     }
                     match child.try_wait() {
                         Ok(Some(status)) => {
-                            // A player that's installed but can't reach the
-                            // sound server exits with an error; try the next.
                             if !status.success() {
                                 player.skip_current();
                             }
@@ -52,11 +61,12 @@ impl Alarm {
                         }
                         Ok(None) => {}
                         Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
                             player.skip_current();
                             break;
                         }
                     }
-                    thread::sleep(Duration::from_millis(30));
                 }
             }
         });
@@ -66,9 +76,88 @@ impl Alarm {
 
 impl Drop for Alarm {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.stop.send(());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+/// An elapsed wait is the only outcome that permits playback to continue.
+fn cancelled(rx: &Receiver<()>, duration: Duration) -> bool {
+    !matches!(rx.recv_timeout(duration), Err(RecvTimeoutError::Timeout))
+}
+
+fn cancelled_until(rx: &Receiver<()>, end: Instant) -> bool {
+    cancelled(rx, end.saturating_duration_since(Instant::now()))
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{cancelled, cancelled_until};
+    use objc2::{AnyThread, rc::{Retained, autoreleasepool}};
+    use objc2_avf_audio::AVAudioPlayer;
+    use objc2_foundation::{NSString, NSURL};
+    use std::{sync::mpsc::Receiver, time::{Duration, Instant}};
+
+    const PREPARE_LEAD: Duration = Duration::from_secs(2);
+
+    /// The player is created, used and released on the alarm worker.
+    fn prepare() -> Option<Retained<AVAudioPlayer>> {
+        let url = NSURL::fileURLWithPath(&NSString::from_str("/System/Library/Sounds/Glass.aiff"));
+        // SAFETY: The URL is valid for the call and the player is confined to this thread.
+        unsafe {
+            let player = AVAudioPlayer::initWithContentsOfURL_error(AVAudioPlayer::alloc(), &url).ok()?;
+            player.setNumberOfLoops(-1);
+            player.prepareToPlay().then_some(player)
+        }
+    }
+
+    /// True means the native player handled the alarm, including cancellation.
+    /// False means the external player should be tried instead.
+    pub(super) fn ring(end: Instant, rx: &Receiver<()>) -> bool {
+        let prepare_at = end.checked_sub(PREPARE_LEAD).unwrap_or(end);
+        if cancelled_until(rx, prepare_at) {
+            return true;
+        }
+
+        autoreleasepool(|_| {
+            let Some(player) = prepare() else { return false; };
+            if cancelled_until(rx, end) {
+                return true;
+            }
+
+            // SAFETY: All operations on this player occur on its owning worker.
+            unsafe {
+                if !player.play() {
+                    return false;
+                }
+                while !cancelled(rx, Duration::from_millis(250)) {
+                    if !player.isPlaying() {
+                        return false;
+                    }
+                }
+                player.stop();
+            }
+            true
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        #[ignore = "requires the macOS audio device; silent manual smoke test"]
+        fn native_player_prepares_plays_and_stops() {
+            objc2::rc::autoreleasepool(|_| {
+                let player = super::prepare().expect("prepare the system sound");
+                unsafe {
+                    player.setVolume(0.0);
+                    assert!(player.play());
+                    assert!(player.isPlaying());
+                    player.stop();
+                    assert!(!player.isPlaying());
+                }
+            });
         }
     }
 }
@@ -199,6 +288,23 @@ mod chime {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_deadline() {
+        let (_tx, rx) = mpsc::channel();
+        let end = Instant::now() + Duration::from_millis(30);
+        assert!(!cancelled_until(&rx, end));
+        assert!(Instant::now() >= end);
+    }
+
+    #[test]
+    fn cancellation_interrupts_the_wait() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(()).unwrap();
+        assert!(cancelled_until(&rx, Instant::now() + Duration::from_secs(60)));
+    }
+
     #[test]
     fn chime_is_a_valid_wav() {
         let wav = super::chime::wav();
